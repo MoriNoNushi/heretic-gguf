@@ -347,6 +347,7 @@ residual-space `ffn_latent_up` projection instead; use `expert_mode = "shared"`.
 
 | Path | What |
 |---|---|
+| [`ADDING_MODELS.md`](ADDING_MODELS.md) | How to add and validate a new GGUF architecture |
 | `heretic_gguf/` | Python package: GGUF I/O, fast dequant (torch), direction computation, ablation assembly, Optuna loop, scorers, CLI, live status UI |
 | `harness/heretic-eval/` | C++ llama.cpp example: the evaluation harness (see Installation) |
 | `harness/examples-CMakeLists.patch` | one-line patch registering the harness in llama.cpp's example build |
