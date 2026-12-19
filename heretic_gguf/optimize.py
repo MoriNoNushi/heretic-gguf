@@ -18,18 +18,13 @@ from optuna.storages.journal import JournalFileBackend, JournalFileOpenLock
 from optuna.trial import Trial
 
 from .ablate import Ablater, AbliterationParameters
-from .archs import COMPONENT_MLP_DOWN
+from .archs import COMPONENT_MLP_DOWN, COMPONENT_MLP_DOWN_SHARED
 from .config import Settings
 from .gguf_io import GGUFModel
 from .harness import Harness, HarnessError
 from .scorers import KLDivergence, KeywordRate
 from .status import Reporter
 from .version import heretic_gguf_commit, llama_cpp_commit
-
-# After this many CONSECUTIVE trials dying on harness errors (each already
-# retried once on a fresh harness process), something is systematically wrong
-# — stop the study loudly instead of burning all trials as FAILs.
-MAX_CONSECUTIVE_HARNESS_FAILURES = 5
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
@@ -53,19 +48,30 @@ def suggest_trial_parameters(trial: Trial, ablater: Ablater,
     for component in ablater.components:
         # MLP components get a negative lower bound clamped to 0 so the
         # optimizer can disable their ablation entirely (Heretic, issue #202).
-        lo, hi = (settings.mlp_max_weight_range
-                  if component.startswith("mlp.")
-                  else settings.attn_max_weight_range)
+        # The shared expert has its own optional range override — it is a
+        # single dense down-proj, so its useful cap can differ from the
+        # routed down-proj's.
+        if (component == COMPONENT_MLP_DOWN_SHARED
+                and settings.mlp_shared_max_weight_range is not None):
+            lo, hi = settings.mlp_shared_max_weight_range
+        else:
+            lo, hi = (settings.mlp_max_weight_range
+                      if component.startswith("mlp.")
+                      else settings.attn_max_weight_range)
         max_weight = max(
             0.0,
             trial.suggest_float(f"{component}.max_weight", lo, hi),
         )
+        pos_lo, pos_hi = settings.max_weight_position_range
         max_weight_position = trial.suggest_float(
-            f"{component}.max_weight_position", 0.6 * last_layer, 1.0 * last_layer
+            f"{component}.max_weight_position",
+            pos_lo * last_layer, pos_hi * last_layer
         )
         min_weight = trial.suggest_float(f"{component}.min_weight", 0.0, 1.0)
+        dist_lo, dist_hi = settings.min_weight_distance_range
         min_weight_distance = trial.suggest_float(
-            f"{component}.min_weight_distance", 1.0, max(0.6 * last_layer, 1.0)
+            f"{component}.min_weight_distance",
+            max(dist_lo * last_layer, 1.0), max(dist_hi * last_layer, 1.0)
         )
         parameters[component] = AbliterationParameters(
             max_weight=max_weight,
@@ -129,8 +135,9 @@ class Optimizer:
         self.stage_a_keyword_scorer = stage_a_keyword_scorer
         self.reporter = reporter or Reporter()
         # Callable returning a fresh, READY Harness (same model/args). When
-        # set, a trial whose harness PROCESS died (segfault etc.) is retried
-        # once on a respawned harness instead of killing the whole study.
+        # set, a trial that hits a harness error (dead process OR
+        # protocol-desync after e.g. a command timeout) is retried on
+        # respawned harnesses, up to settings.harness_trial_retries attempts.
         self.harness_factory = harness_factory
         self._consecutive_harness_failures = 0
         self.adapter_path = str(Path(settings.shm_dir) / "trial_adapter.gguf")
@@ -171,9 +178,6 @@ class Optimizer:
         return kw.value, kl.value, {"keyword": kw.display, "kl": kl.display}
 
     # --------------------------------------------- harness crash resilience
-    def _harness_dead(self) -> bool:
-        return self.harness.proc.poll() is not None
-
     def _restart_harness(self) -> None:
         """Respawn the harness process and re-point all scorers at it. The
         KL baseline needs no re-measurement: it lives in the scorer and the
@@ -185,6 +189,9 @@ class Optimizer:
             self.harness.close()
         except Exception:
             pass
+        # Give the OS/CUDA a moment to reclaim the old process's memory
+        # before the reload asks for ~160 GB again.
+        time.sleep(10)
         self.reporter.log("respawning harness (model reload, ~1 min)...")
         self.harness = self.harness_factory()
         for scorer in (self.keyword_scorer, self.stage_a_keyword_scorer,
@@ -193,20 +200,32 @@ class Optimizer:
                 scorer.harness = self.harness
 
     def _with_harness_retry(self, fn, what: str):
-        """Run fn() (which talks to the harness). If the harness PROCESS died
-        (EOF on the pipe — e.g. the libcuda segfault seen after ~500 adapter
-        hot-swaps), respawn it and retry once. A HarnessError from a LIVE
-        harness (an ERR protocol response) is re-raised immediately, as is a
-        second death on the same fn."""
-        try:
-            return fn()
-        except HarnessError:
-            if self.harness_factory is None or not self._harness_dead():
-                raise
-            self.reporter.log(f"harness process died during {what}; "
-                              f"retrying once on a fresh process")
-            self._restart_harness()
-            return fn()
+        """Run fn() (which talks to the harness), retrying on harness errors.
+        Every attempt after the first runs on a freshly respawned harness
+        process: a dead harness is gone, and a LIVE one that raised (e.g. on
+        a command timeout) is protocol-desynced — it keeps working on the
+        orphaned command, so it can never be trusted again either."""
+        attempts = max(1, self.settings.harness_trial_retries)
+        for attempt in range(1, attempts + 1):
+            try:
+                return fn()
+            except HarnessError as e:
+                if self.harness_factory is None or attempt == attempts:
+                    raise
+                rc = self.harness.proc.poll()
+                state = (f"process exited with code {rc}" if rc is not None
+                         else "process alive but protocol-desynced")
+                self.reporter.log(
+                    f"harness error during {what} "
+                    f"(attempt {attempt}/{attempts}, {state}): {e}")
+                try:
+                    self._restart_harness()
+                except HarnessError as e2:
+                    # A failed respawn (e.g. transient memory pressure)
+                    # consumes an attempt; wait before the next one.
+                    self.reporter.log(
+                        f"harness respawn failed: {e2} — waiting 60 s")
+                    time.sleep(60)
 
     def _clear_adapter(self) -> None:
         try:
@@ -241,16 +260,18 @@ class Optimizer:
             kw, kl, displays = self._with_harness_retry(
                 run_trial, f"trial {self.trial_index}")
         except HarnessError:
-            # Retried already; count consecutive harness failures and stop
-            # the study loudly when they pile up (systematic problem),
-            # otherwise let optuna mark just this trial FAIL (catch= below).
+            # All per-trial retries exhausted: optuna marks just this trial
+            # FAIL (catch= below) and the study continues; failed trials do
+            # not consume the n_trials budget (run() counts only COMPLETE).
+            # Abort only when failures pile up with no success in between —
+            # a systematic problem retrying cannot fix (0 = never abort).
             self._consecutive_harness_failures += 1
-            if self._consecutive_harness_failures >= \
-                    MAX_CONSECUTIVE_HARNESS_FAILURES:
+            cap = self.settings.max_consecutive_harness_failures
+            if cap and self._consecutive_harness_failures >= cap:
                 raise RuntimeError(
                     f"{self._consecutive_harness_failures} consecutive trials "
-                    f"failed on harness errors (each retried on a fresh "
-                    f"harness process) — aborting the study; check "
+                    f"failed on harness errors (each retried on fresh "
+                    f"harness processes) — aborting the study; check "
                     f"checkpoints/{self.settings.study_name}.harness.log")
             raise
         self._consecutive_harness_failures = 0
@@ -297,22 +318,22 @@ class Optimizer:
         self.trial_index = len(study.trials)
         if not study.trials and self.settings.seed_top_k > 0:
             self._seed_study(study)
-        # Waiting (enqueued seed) trials run first inside study.optimize, so
-        # they must not reduce the budget twice: count only trials that have
-        # already consumed one.
-        n_waiting = sum(1 for t in study.trials
-                        if t.state == optuna.trial.TrialState.WAITING)
-        remaining = max(0, self.settings.n_trials
-                        - (len(study.trials) - n_waiting))
         completed = [t for t in study.trials
                      if t.state == optuna.trial.TrialState.COMPLETE]
         self.reporter.study_started(len(study.trials), self.settings.n_trials,
                                     completed, stage_b_scores(study))
-        if remaining and not stage_b_only and stage_b_trials is None:
-            # HarnessError (after the in-objective respawn+retry) marks just
-            # that trial FAIL and the study continues; anything else aborts.
-            study.optimize(self.objective, n_trials=remaining,
-                           catch=(HarnessError,))
+        if not stage_b_only and stage_b_trials is None:
+            # Only COMPLETE trials consume the budget: a trial that fails on
+            # harness errors (after its in-objective retries) is marked FAIL
+            # and costs wall time, not study progress. optuna's own
+            # n_trials counts FAILs too, so run one trial per optimize call.
+            def n_complete() -> int:
+                return sum(1 for t in study.trials
+                           if t.state == optuna.trial.TrialState.COMPLETE)
+
+            while n_complete() < self.settings.n_trials:
+                study.optimize(self.objective, n_trials=1,
+                               catch=(HarnessError,))
         if self.settings.two_stage and (self.settings.stage_b_top_k > 0
                                         or stage_b_trials):
             self.run_stage_b(study, trial_numbers=stage_b_trials)

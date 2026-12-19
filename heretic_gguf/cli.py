@@ -44,9 +44,13 @@ def _open_model(settings: Settings) -> GGUFModel:
 
 def _arch_spec(settings: Settings, model: GGUFModel) -> ArchSpec:
     """Resolve the model's ArchSpec and apply per-arch defaults for config
-    keys left empty (currently just response_prefix)."""
+    keys left empty (currently just response_prefix). The literal value
+    "none" forces an empty prefix, opting out of the arch default — e.g. to
+    evaluate a reasoning model WITH its thinking enabled."""
     spec = get_arch_spec(model.arch, model)
-    if not settings.response_prefix and spec.response_prefix:
+    if settings.response_prefix.strip().lower() == "none":
+        settings.response_prefix = ""
+    elif not settings.response_prefix and spec.response_prefix:
         settings.response_prefix = spec.response_prefix
     return spec
 
@@ -58,8 +62,14 @@ def _open_harness(settings: Settings, spec: ArchSpec, stderr=None) -> Harness:
     # The residual capture node travels via env var so one harness binary
     # serves every registered arch (no rebuild per arch).
     capture_node = settings.capture_node or spec.capture_node
+    env_extra = {"HERETIC_CAPTURE_NODE": capture_node}
+    if spec.arch in ("glm5-next", "minimax-m3", "minimaxm31_sakura"):
+        # Sparse/hybrid attention graph capture can exceed the small VRAM
+        # headroom left by a multi-GPU expert split; disable CUDA graphs.
+        env_extra["GGML_CUDA_DISABLE_GRAPHS"] = "1"
     return Harness(settings.harness_binary, args, shm_dir=settings.shm_dir,
-                   stderr=stderr, env_extra={"HERETIC_CAPTURE_NODE": capture_node})
+                   stderr=stderr, cmd_timeout=settings.harness_cmd_timeout,
+                   env_extra=env_extra)
 
 
 def _make_ablater(settings: Settings, model: GGUFModel,
@@ -87,6 +97,7 @@ def _make_kw_scorer(settings: Settings, harness: Harness,
         prefix=settings.response_prefix,
         max_tokens=max_tokens,
         groups=settings.prompt_groups(specs),
+        strip_thinking=settings.keyword_strip_thinking,
     )
 
 
@@ -179,6 +190,7 @@ def _baseline_fingerprint(settings: Settings) -> dict:
         "chat_template_file": settings.chat_template_file,
         "max_response_length": settings.max_response_length,
         "keyword_markers": settings.keyword_markers or DEFAULT_KEYWORDS,
+        "keyword_strip_thinking": settings.keyword_strip_thinking,
         # The harness configuration (incl. --jinja / chat template source)
         # affects the measured logits, so it invalidates the cache too.
         "harness_binary": settings.harness_binary,
@@ -661,6 +673,7 @@ def cmd_export(args) -> None:
         GGUFModel.write_adapter(
             args.out, arch=model.arch, rank=rank, tensors=tensors,
             metadata=_adapter_metadata(settings, study, trial),
+            pad_rank=args.pad_rank,
         )
         print(f"wrote adapter -> {args.out}")
         print(f"run with: llama-server -m <base.gguf> --lora {args.out} ...")
@@ -900,6 +913,14 @@ def cmd_selftest(args) -> None:
 
 
 def main() -> None:
+    # Force PCI-bus CUDA device order for THIS process too, not just the
+    # harness subprocess (harness.py): torch's default order is fastest-first,
+    # so on mixed-GPU boxes cuda:0 can be a different physical card than PCI 0
+    # — ablate_device = "cuda:0" would then run the precompute on a card the
+    # harness has already filled with expert stacks and OOM. Must run before
+    # the first torch CUDA call, i.e. at the top of main().
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
     p = argparse.ArgumentParser(prog="heretic-gguf")
     p.add_argument("--config", default="config.toml")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -957,6 +978,11 @@ def main() -> None:
                     help="adapter mode: output .gguf FILE; merged mode: "
                          "output DIRECTORY (shards are written inside it "
                          "keeping their split names)")
+    sp.add_argument("--pad-rank", type=int, default=None, metavar="N",
+                    help="adapter mode: zero-pad the LoRA rank to N (alpha "
+                         "adjusted; output is mathematically identical). "
+                         "Rank-1 adapters otherwise miss llama.cpp's fast "
+                         "CUDA mmvf kernels and crash the ROCm build")
     sp.set_defaults(fn=cmd_export)
 
     sp = sub.add_parser("verify", help="rebuild a trial with row_normalization "

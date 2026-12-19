@@ -162,11 +162,36 @@ class Settings:
     n_startup_trials: int = 60
     study_checkpoint_dir: str = "checkpoints"
     study_name: str = "heretic-gguf"
+    # Timeout (seconds) for a single harness command. Generation-bound: a
+    # full-eval GENERATE must finish within this, so thinking-enabled studies
+    # (long generations) need a much larger value — a timeout desyncs the
+    # protocol (the harness keeps working on the orphaned command).
+    harness_cmd_timeout: int = 1800
+    # Attempts per trial on harness errors; every attempt after the first
+    # runs on a freshly respawned harness process (a dead or protocol-desynced
+    # harness can never be trusted again). After the last attempt the trial
+    # is marked FAIL and the study continues.
+    harness_trial_retries: int = 3
+    # Abort the study after this many CONSECUTIVE failed trials (a systematic
+    # problem retrying cannot fix). 0 = never abort. Failed trials never
+    # count toward n_trials (only COMPLETE ones do).
+    max_consecutive_harness_failures: int = 25
     # Per-component max_weight search ranges [lo, hi] (Heretic hardcodes
     # 0.8..1.5 for attn, -0.25..1.5 for MLP). MLP lo < 0 is clamped to 0 so
     # TPE can switch the component off (Heretic issue #202 behavior).
     attn_max_weight_range: list[float] = field(default_factory=lambda: [0.8, 1.5])
     mlp_max_weight_range: list[float] = field(default_factory=lambda: [-0.25, 1.5])
+    # Optional override for the "mlp.down_proj.shared" component only; None ->
+    # it uses mlp_max_weight_range like the routed mlp.down_proj. The shared
+    # expert is a single dense down-proj (not routing-scaled), so its useful
+    # strength range can differ from the routed one.
+    mlp_shared_max_weight_range: list[float] | None = None
+    # Weight-kernel position/distance search ranges, as FRACTIONS of the last
+    # layer index (Heretic hardcodes position in [0.6L, L] and distance in
+    # [1, 0.6L]). The distance lower bound is clamped up to 1.0 layer, so the
+    # defaults below reproduce Heretic exactly.
+    max_weight_position_range: list[float] = field(default_factory=lambda: [0.6, 1.0])
+    min_weight_distance_range: list[float] = field(default_factory=lambda: [0.0, 0.6])
     # Seed a FRESH study with the top trials of a previous one: the top
     # seed_top_k completed trials (non-dominated fronts, filled in order) of
     # seed_from_study in seed_from_checkpoint_dir are enqueued before the
@@ -181,6 +206,9 @@ class Settings:
     response_prefix: str = ""             # e.g. "<think></think>" for reasoning models
     max_response_length: int = 100
     keyword_markers: list[str] | None = None
+    # Score only the final answer after the last "</think>" when evaluating
+    # with thinking enabled (empty response_prefix on a reasoning model).
+    keyword_strip_thinking: bool = False
 
     # Two-stage evaluation (generation dominates trial cost):
     # Stage A runs for EVERY trial (cheap: fewer prompts, shorter responses)

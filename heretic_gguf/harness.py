@@ -44,6 +44,10 @@ class Harness:
         # Stable PCI-bus device order so -ts/-ot device indices mean the same
         # thing on every run (default CUDA order is fastest-first).
         env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+        # Work around the glm5-next/mimo2 multi-backend MoE CUDA fault on
+        # mainline llama.cpp (illegal memory access with split-brain expert
+        # layouts, see NOTES.md 2026-10-12 entry): disable ggml-cuda op fusion.
+        env.setdefault("GGML_CUDA_DISABLE_FUSION", "1")
         env.update(env_extra or {})
         self.proc = subprocess.Popen(
             cmd,

@@ -40,7 +40,7 @@ from .gguf_io import (
     GGUFModel,
     adapter_tensor_names,
 )
-from .quants import dequant_mxfp4, dequant_q8_0
+from .quants import dequant_iq4_xs, dequant_mxfp4, dequant_q8_0
 from gguf.constants import GGMLQuantizationType as QType
 
 
@@ -118,17 +118,20 @@ class Ablater:
     def _dequant_tensor(self, name: str, e0: int, e1: int) -> torch.Tensor:
         """Dequant expert slice [e0, e1) (or whole 2-D tensor when e1 is None)
         to (rows, in) float32 on self.device, where rows = (e1-e0)*out for
-        expert tensors. Uses the fast torch path for MXFP4/Q8_0."""
+        expert tensors. Uses the fast torch path for MXFP4/Q8_0/IQ4_XS."""
         ref = self.model.info(name)
         t = ref.reader.tensors[ref.tensor_index]
         raw_np = t.data
-        if ref.qtype in (QType.MXFP4, QType.Q8_0):
+        if ref.qtype in (QType.MXFP4, QType.Q8_0, QType.IQ4_XS):
             if ref.n_experts:
-                rows_per_expert = raw_np.shape[1]
                 raw_np = raw_np[e0:e1].reshape(-1, raw_np.shape[-1])
+            else:
+                raw_np = raw_np.reshape(-1, raw_np.shape[-1])
             raw = torch.from_numpy(np.ascontiguousarray(raw_np)).to(self.device)
             if ref.qtype == QType.MXFP4:
                 return dequant_mxfp4(raw)
+            if ref.qtype == QType.IQ4_XS:
+                return dequant_iq4_xs(raw)
             return dequant_q8_0(raw)
         # Fallback: pip gguf lib (CPU).
         if ref.n_experts:

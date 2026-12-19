@@ -300,8 +300,7 @@ class LiveReporter(Reporter):
                           f"{e.values[1]:.4f}", stage)
         if not rows:
             table.add_row("—", "—", "no completed trials yet", "—", "")
-        title = (f"top {self._N_TOP} trials (best-known score; "
-                 f"stage A rows are optimistic until B-measured)")
+        title = f"top {self._N_TOP} trials"
         if self.baseline_display:
             title += f" · baseline refusals {self.baseline_display}"
         return Panel(table, title=title, border_style="grey37", padding=(0, 1))

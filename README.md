@@ -22,8 +22,13 @@ requantized in place) or as a permanent adapter you can pass to
 Primary development target: **DeepSeek-V4-Flash-0731** (`deepseek4`, 284B
 total / 13B active MoE, UD-Q4_K_XL), where loading the original weights is not
 an option and no `transformers` implementation exists. Also validated
-end-to-end on **Qwen3.6-35B-A3B** (`qwen35moe`); other architectures can be
-added via a small `ArchSpec` (see `heretic_gguf/archs.py`).
+end-to-end on **Qwen3.6-35B-A3B** (`qwen35moe`), **Qwen3.8-Flash-Next** and
+**Qwen4-35B-A3B** (`qwen4exp`), **GLM-5.3-Flash** (`glm5-next`),
+**MiMo-V2.6-Flash-RL** (`mimo2`), **MiniMax-M3.1-Flash** (`minimax-m3` /
+`minimaxm31_sakura`), and
+**NemoChonk-Flash-422B-A24B-Preview** (`nemochonk`, Mistral 5 Flash Preview);
+other architectures can be added via a small `ArchSpec` (see
+`heretic_gguf/archs.py`).
 
 ## Why heretic-gguf: measured memory footprint
 
@@ -68,7 +73,8 @@ inference with — one GPU, no second copy of the weights, ever.
 - Resumable studies (Optuna journal + cached baseline — a restart skips the
   baseline re-measurement and goes straight to trials), per-trial JSONL logs,
   provenance embedded in exported adapters, live status dashboard.
-- Supported architectures: `deepseek4`, `qwen35moe` (more via
+- Supported architectures: `deepseek4`, `qwen35moe`, `qwen4exp`, `glm5-next`,
+  `mimo2`, `minimax-m3`, `minimaxm31_sakura`, `nemochonk` (more via
   `heretic_gguf/archs.py`).
 
 ## Requirements
@@ -268,6 +274,9 @@ second pass rather than `trial.report`-based pruning.)
 Note the residual *direction* is a property of the pre-MoE collapsed stream,
 so per-expert *directions* are not measurable; per-expert **strength** is the
 meaningful axis, and it is fully supported end-to-end (3-D adapter slices).
+NemoChonk is the exception to per-expert strength control: its routed experts
+emit a lower-dimensional latent vector, so `mlp.down_proj` ablates their shared
+residual-space `ffn_latent_up` projection instead; use `expert_mode = "shared"`.
 
 ## What is faithfully ported from Heretic
 
@@ -280,16 +289,27 @@ meaningful axis, and it is fully supported end-to-end (3-D adapter slices).
   min_weight_distance` with the MLP lower bound at −0.25 clamped to 0
   (Heretic issue #202 behavior). The `max_weight` search ranges default to
   Heretic's hardcoded values but are configurable
-  (`attn_max_weight_range` / `mlp_max_weight_range`), and a fresh study can
+  (`attn_max_weight_range` / `mlp_max_weight_range`, with an optional
+  `mlp_shared_max_weight_range` override for the shared-expert component
+  alone, plus the kernel
+  `max_weight_position_range` / `min_weight_distance_range` as fractions of
+  the last layer), and a fresh study can
   be seeded with the top trials of a previous one (`seed_from_*` /
   `seed_top_k`).
 - Row normalization modes `none` / `pre` / `full` (norm-preserving biprojected
   abliteration with `svd_lowrank`, rank configurable) applied to
   `W` dequantized from the GGUF.
 - Scorers: refusal keyword rate (Heretic's marker list, extended with
-  simplified/traditional Chinese refusal markers) on held-out harmful prompts
+  simplified/traditional Chinese refusal markers and first-person-negation
+  markers — "I'm not going to / able to ...", GLM-5.3's dominant refusal
+  phrasing, ~17% of its refusals) on held-out harmful prompts
   with greedy ≤100-token responses; first-token KL divergence against the
-  unablated baseline on held-out harmless prompts.
+  unablated baseline on held-out harmless prompts. Reasoning models are
+  evaluated with a CoT-skip `response_prefix` by default (per-arch);
+  `response_prefix = "none"` forces an empty prefix to evaluate WITH
+  thinking enabled (template kwargs such as `--reasoning-effort` are
+  forwarded by the harness), and `keyword_strip_thinking = true` then
+  scores only the final answer after the last `</think>`.
 - Multi-objective TPE (`multivariate=True`, 60 startup trials), journal
   checkpointing, Pareto-front trial selection.
 
@@ -336,6 +356,14 @@ meaningful axis, and it is fully supported end-to-end (3-D adapter slices).
 
 ## Known limitations
 
+- On mainline llama.cpp, glm5-next (and other MoE archs whose `-ot`
+  overrides split one layer's expert tensors across devices/CPU) can die
+  with a CUDA illegal memory access on some prompts (an upstream
+  multi-backend MoE bug, not caused by the adapter). The harness
+  subprocess therefore runs with `GGML_CUDA_DISABLE_FUSION=1` by default
+  (a few percent slower decode); apply the same env var to
+  `llama-server`/`llama-cli` if you hit it, or move the split layers
+  fully onto one backend.
 - Trial wall time is dominated by generation: 100 prompts × 100 tokens takes
   minutes per trial on large models. Use `two_stage = true` (Stage A ranks
   cheaply, Stage B re-scores only the top-K) before committing to a full
@@ -347,11 +375,22 @@ meaningful axis, and it is fully supported end-to-end (3-D adapter slices).
   pick trials via `export --trial/--pareto-index`.
 - llama.cpp applies LoRA scale as `alpha/rank` per adapter file; we set
   `alpha = rank` (strength exactly 1). Per-tensor scaling is baked into B.
+- Runtime LoRA has a generation-speed cost on stock llama.cpp for adapters
+  covering routed experts (rank-1 F16 `mul_mat_id` falls off the fast CUDA
+  kernel paths, and untagged adapter buffers get pulled onto the GPU with
+  per-token host->device copies — ~25-40% slower decode depending on
+  offload layout). Export with `--pad-rank 2` to enable faster kernels;
+  `--mode merged` has zero runtime overhead.
 - Only output projections are ablated (`attn.o_proj`, `mlp.down_proj`,
   optional shared expert) — same scope as Heretic.
-- Quantization support: MXFP4 and Q8_0 are on the fast torch path (verified,
-  byte-lossless requant); other K-quants fall back to the slower pip `gguf`
-  dequant; imatrix quants (IQ*/TQ*) are unsupported.
+- Quantization support: MXFP4, Q8_0, and IQ4_XS are on the fast torch path
+  (verified dequant, byte-lossless requant for MXFP4/Q8_0); K-quants and
+  legacy quants (Q4_K/Q5_K/Q5_1/...) fall back to the slower pip `gguf`
+  dequant (Q5_1 verified, requant round-trips). Merged export requantizes
+  patched tensors, so it needs a pip `gguf` quantizer for the tensor type
+  (F32/F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/TQ1_0/TQ2_0/MXFP4) — imatrix and
+  K-quant tensors are therefore adapter-export-only; `export --mode merged`
+  checks this up front and says so.
 
 ## License
 

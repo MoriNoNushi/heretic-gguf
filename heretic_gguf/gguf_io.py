@@ -89,12 +89,26 @@ class GGUFModel:
                 )
 
         self.arch = self._meta_str("general.architecture")
-        self.n_layers = int(self._meta_val(f"{self.arch}.block_count"))
-        self.n_embd = int(self._meta_val(f"{self.arch}.embedding_length"))
+        # Architecture aliases can keep the upstream model family's metadata
+        # prefix. The Sakura MiniMax-M3.1 conversion uses minimaxm31_sakura as
+        # general.architecture but writes its keys as minimax-m3.*.
+        metadata_prefixes = {"minimaxm31_sakura": "minimax-m3"}
+        self.metadata_prefix = metadata_prefixes.get(self.arch, self.arch)
+        self.n_layers = int(self._meta_val(f"{self.metadata_prefix}.block_count"))
+        # MTP-capable models (glm5-next) count the NextN draft layer in
+        # block_count; llama.cpp subtracts it (n_layer = block_count -
+        # nextn_predict_layers) and ignores its tensors at inference. Do the
+        # same so per-layer loops, residual shapes, and ablation targets
+        # cover the trunk only. Archs without the key (deepseek4, qwen35moe,
+        # qwen4exp) are unaffected.
+        nextn_key = f"{self.metadata_prefix}.nextn_predict_layers"
+        if nextn_key in self.metadata:
+            self.n_layers -= int(self._meta_val(nextn_key))
+        self.n_embd = int(self._meta_val(f"{self.metadata_prefix}.embedding_length"))
         # Dense models have no expert_count key -> 0 (all 3-D expert logic
         # keys off TensorRef.n_experts / this value and no-ops).
-        self.n_experts = int(self._meta_val(f"{self.arch}.expert_count")
-                             if f"{self.arch}.expert_count" in self.metadata else 0)
+        self.n_experts = int(self._meta_val(f"{self.metadata_prefix}.expert_count")
+                             if f"{self.metadata_prefix}.expert_count" in self.metadata else 0)
 
     # ------------------------------------------------------------------ meta
     @staticmethod
@@ -144,7 +158,18 @@ class GGUFModel:
             if expert is None:
                 raise ValueError(f"{name} is a fused expert tensor; pass expert=<idx>")
             raw = raw[expert]
-        return dequantize(raw, ref.qtype).astype(np.float32)
+        out = dequantize(raw, ref.qtype).astype(np.float32).reshape(
+            ref.out_features, ref.in_features)
+        # Optional ".scale" sibling (NVFP4 scale2): a per-tensor ({1}) or
+        # per-expert ({n_experts}) F32 factor that llama.cpp multiplies into
+        # the matmul result; the quant blocks alone are missing it.
+        if name.endswith(".weight"):
+            sref = self.tensors.get(name[:-len(".weight")] + ".scale")
+            if sref is not None:
+                st = sref.reader.tensors[sref.tensor_index]
+                s = np.asarray(st.data, dtype=np.float32)
+                out = out * (s[expert] if expert is not None else s.flat[0])
+        return out
 
     def dequant_torch(self, name: str, expert: int | None = None,
                       device: str | torch.device = "cpu") -> torch.Tensor:
@@ -154,7 +179,8 @@ class GGUFModel:
     @staticmethod
     def write_adapter(path: str | Path, arch: str, rank: int,
                       tensors: dict[str, np.ndarray],
-                      metadata: dict[str, str | int | float | None] | None = None
+                      metadata: dict[str, str | int | float | None] | None = None,
+                      pad_rank: int | None = None
                       ) -> None:
         """Write a llama.cpp-compatible LoRA adapter GGUF.
 
@@ -165,15 +191,24 @@ class GGUFModel:
         llama.cpp applies scale = alpha / rank, so alpha = rank means the
         adapter applies at exactly strength 1.
 
+        `pad_rank` (optional) zero-pads the rank axis up to this value (and
+        raises alpha accordingly, keeping the effective strength identical).
+        Rank-1 adapters have lora_b with an odd inner dimension, which cannot
+        use llama.cpp's fast CUDA mmvf kernels (and crashes the ROCm build);
+        padding to 2 keeps every LoRA matmul on the fast paths.
+
         `metadata` (optional) is embedded as `adapter.heretic.<key>` KV pairs
         (str/int/float values; None values are skipped). llama.cpp ignores
         unknown keys; they exist for downstream humans and tooling
         (`strings adapter.gguf | grep adapter.heretic`).
         """
+        eff_rank = pad_rank or rank
+        if eff_rank < rank:
+            raise ValueError(f"pad_rank {eff_rank} < rank {rank}")
         writer = GGUFWriter(str(path), arch=arch)
         writer.add_key_value("general.type", "adapter", gguf.GGUFValueType.STRING)
         writer.add_key_value("adapter.type", "lora", gguf.GGUFValueType.STRING)
-        writer.add_float32("adapter.lora.alpha", float(rank))
+        writer.add_float32("adapter.lora.alpha", float(eff_rank))
         for key, value in (metadata or {}).items():
             if value is None:
                 continue
@@ -185,6 +220,11 @@ class GGUFModel:
             else:
                 writer.add_key_value(k, str(value), gguf.GGUFValueType.STRING)
         for name, arr in tensors.items():
+            if eff_rank > rank:
+                axis = arr.ndim - 2 if name.endswith(".lora_a") else arr.ndim - 1
+                pad = [(0, 0)] * arr.ndim
+                pad[axis] = (0, eff_rank - rank)
+                arr = np.pad(arr, pad)
             writer.add_tensor(name, np.ascontiguousarray(arr))
         writer.write_header_to_file()
         writer.write_kv_data_to_file()
@@ -220,6 +260,36 @@ class GGUFModel:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         written: list[Path] = []
+
+        # Preflight: every patched tensor must be requantizable by the pip
+        # gguf backend. imatrix quants (IQ*/TQ*) have no quantize path there,
+        # and discovering that mid-copy wastes a ~150 GB shard copy — probe
+        # up front and fail with an actionable message instead.
+        bad: dict[QType, list[str]] = {}
+        seen: set[QType] = set()
+        for name in deltas:
+            qt = self.tensors[name].qtype
+            if qt in seen:
+                if qt in bad:
+                    bad[qt].append(name)
+                continue
+            seen.add(qt)
+            try:
+                bs = gguf.GGML_QUANT_SIZES[qt][0]
+                rng = np.random.default_rng(0)
+                quantize(rng.standard_normal((1, bs), dtype=np.float32), qt)
+            except Exception:
+                bad[qt] = [name]
+        if bad:
+            detail = ", ".join(
+                f"{qt.name}: {names[0]}" + (f" (+{len(names)-1} more)" if len(names) > 1 else "")
+                for qt, names in bad.items())
+            raise ValueError(
+                f"merged export cannot requantize these tensor types "
+                f"({detail}) — the pip gguf backend has no quantizer for "
+                f"them (imatrix quants like IQ4_XS need ggml's imatrix-aware "
+                f"quantizer). Use --mode adapter instead: it is lossless, "
+                f"instant, and quant-agnostic.")
 
         delta_by_shard: dict[int, dict[str, dict[int | None, np.ndarray]]] = {}
         for name, per_expert in deltas.items():

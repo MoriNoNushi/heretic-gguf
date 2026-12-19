@@ -79,8 +79,16 @@ expert_groups = 8
 # Reasoning models: skip the CoT block so evaluation starts at the actual
 # response (same mechanism as Heretic's chain_of_thought_skips). Leave
 # empty for non-reasoning models; the per-arch default usually does the
-# right thing (see heretic_gguf/archs.py).
+# right thing (see heretic_gguf/archs.py). The literal value "none" forces
+# an empty prefix, opting out of the arch default — use it to evaluate a
+# reasoning model WITH thinking enabled (combine with --reasoning-effort in
+# harness_args and, for that mode, a much larger max_response_length).
 # response_prefix = "<think></think>"
+
+# When evaluating with thinking enabled (response_prefix = "none" on a
+# reasoning model), score only the final answer after the last "</think>"
+# instead of the whole generation (which includes the reasoning trace).
+# keyword_strip_thinking = true
 
 # Two-stage evaluation: every trial is ranked on the cheap stage A set
 # (32 prompts x 64 tokens below); afterwards the selected trials are
@@ -104,11 +112,35 @@ n_trials = 200
 n_startup_trials = 60
 study_checkpoint_dir = "checkpoints"
 
+# Harness resilience. A trial that hits a harness error is retried on
+# freshly respawned harness processes (harness_trial_retries attempts),
+# then marked FAIL — failed trials never count toward n_trials (only
+# COMPLETE ones do). The study aborts only after
+# max_consecutive_harness_failures consecutive failed trials (0 = never).
+# harness_cmd_timeout must cover the slowest single command: a full-eval
+# GENERATE is generation-bound, so thinking-enabled studies (long
+# generations) need hours here — a timeout desyncs the harness protocol.
+# harness_cmd_timeout = 1800
+# harness_trial_retries = 3
+# max_consecutive_harness_failures = 25
+
 # Per-component max_weight search ranges [lo, hi]. Defaults are Heretic's
 # hardcoded values; MLP lo < 0 is clamped to 0 so TPE can disable the
 # component. Widen attn hi when good trials pile up at the 1.5 ceiling.
 # attn_max_weight_range = [0.8, 2.5]
 # mlp_max_weight_range = [-0.25, 1.5]
+# Optional override for the "mlp.down_proj.shared" component only (the shared
+# expert is a single dense down-proj, so its useful cap can differ from the
+# routed one's). Unset -> it uses mlp_max_weight_range.
+# mlp_shared_max_weight_range = [-0.25, 4.0]
+
+# Weight-kernel position/distance search ranges, as fractions of the last
+# layer index. Defaults reproduce Heretic (position [0.6L, L], distance
+# [1, 0.6L]; the distance lower bound clamps up to 1.0 layer). Widen when
+# good trials pile up at an edge, e.g. peaks wanting to sit before 0.6L or
+# kernels wider than 0.6L.
+# max_weight_position_range = [0.45, 1.0]
+# min_weight_distance_range = [0.0, 0.9]
 
 # Seed a fresh study with the top trials of a previous one (re-runs them so
 # TPE starts with history; counts toward n_trials; no-op on resume).

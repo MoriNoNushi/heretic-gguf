@@ -1,7 +1,10 @@
 # Pinned llama.cpp commit this repo's heretic-eval harness is built against.
-# The harness touches semi-internal llama.cpp APIs (cb_eval, adapter init)
-# that change between upstream commits — check out this exact commit before
-# building, or expect to re-validate.
-# NOTE: the harness itself lives at examples/heretic-eval/ inside the
-# llama.cpp tree as a local (untracked) addition on top of this commit.
-c5a4a0bb832fcdb44487996150b3141490fdff69
+# The harness touches semi-internal llama.cpp APIs (cb_eval, adapter init,
+# common_batch) that change between upstream commits — check out this exact
+# commit before building, or expect to re-validate.
+#
+# This revision includes NemoChonk Nano/Flash (Mistral 5 Preview), including
+# built-in MTP GGUFs, plus Qwen4 merged-tensor support and native MiniMax M3.1
+# quant-scale handling. The harness itself lives at examples/heretic-eval/
+# inside the llama.cpp tree as a local addition on top of this commit.
+3ea58b123c87a5a9f414fd9cd7476092655e6b8f
